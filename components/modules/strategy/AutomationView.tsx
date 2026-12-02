@@ -14,6 +14,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getSession } from "@/lib/central";
+import { latestCommandRow } from "@/lib/central/commandState";
 import { usePasswordGate } from "./controlAuth";
 
 const PAIRS = ["pair_1", "pair_2", "pair_3", "pair_4"] as const;
@@ -139,10 +140,10 @@ async function awaitReadback(commandId: string): Promise<{ status: string | null
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 2_000));
     try {
-      const r = await fetch(`${COMMANDS_URL}?command_id=${encodeURIComponent(commandId)}&limit=1`,
+      const r = await fetch(`${COMMANDS_URL}?command_id=${encodeURIComponent(commandId)}&limit=50`,
                            { headers: authHeaders(), cache: "no-store" });
       if (!r.ok) continue;
-      const row = ((await r.json()).results ?? [])[0];
+      const row = latestCommandRow((await r.json()).results ?? []);
       const fs = row?.final_status as string | undefined;
       if (fs && terminal.has(fs)) {
         const rb = row.readback_value, pl = row.payload;

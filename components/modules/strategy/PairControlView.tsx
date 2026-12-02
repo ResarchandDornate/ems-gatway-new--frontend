@@ -22,6 +22,7 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getSession } from "@/lib/central";
+import { nextStepLastUpdatedAt } from "@/lib/central/commandState";
 import { usePasswordGate } from "./controlAuth";
 import { Lock, Unlock, Check, X, Loader2, Circle, Minus } from "lucide-react";
 
@@ -263,7 +264,7 @@ export function PairControlView({ gatewayId }: { gatewayId: string }) {
       // carry the run we think is active so the gateway only advances a matching one
       const p = pl(sel);
       args.expected_runtime = { run_id: p.run_id ?? null, stage: sel?.stage ?? null,
-                                last_updated_at: sel?.sample_time_utc ?? null };
+                                last_updated_at: nextStepLastUpdatedAt(p, sel?.sample_time_utc ?? null) };
     }
     if (type === "pair_safe_stop" || type === "pair_abort" || type === "safe_stop_all") {
       args.open_bms = openBms;
