@@ -375,14 +375,20 @@ export function AutomationView({ gatewayId }: { gatewayId: string }) {
 
       // On/off only -> enable/disable (a site_operator may disable; disable never needs confirm).
       // Any schedule change -> set_schedule (admin only), a full replace the gateway reads back.
+      // v1.5.2: enable/set_schedule carry the current S10 config_revision (+ safety_epoch for enable)
+      // so the gateway stale-guard accepts them; disable needs none.
+      const expectedRevision = st?.config_revision ?? null;
+      const expectedEpoch = (st?.payload as Record<string, unknown> | undefined)?.safety_epoch ?? null;
       let commandType: string;
       let args: Record<string, unknown>;
       if (!scheduleChanged) {
         commandType = form.enabled ? "automation_enable" : "automation_disable";
-        args = {};
+        args = form.enabled
+          ? { expected_config_revision: expectedRevision, expected_safety_epoch: expectedEpoch }
+          : {};
       } else {
         commandType = "automation_set_schedule";
-        args = { schedule: toConfig(form) };
+        args = { schedule: { ...toConfig(form), version: 2 }, expected_config_revision: expectedRevision };
       }
 
       // Enabling or re-scheduling while pairs are running stops and restarts them — confirm first.
