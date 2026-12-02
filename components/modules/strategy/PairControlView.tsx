@@ -106,6 +106,7 @@ const COMMANDS = {
   pair_precheck:        { label: "Precheck",        needsDir: true,  needsPower: true,  danger: false },
   pair_automatic_start: { label: "Automatic Start", needsDir: true,  needsPower: true,  danger: true  },
   pair_set_power:       { label: "Set Power",       needsDir: true,  needsPower: true,  danger: true  },
+  pair_next_step:       { label: "Next Step",       needsDir: true,  needsPower: true,  danger: true  },
   pair_zero_power:      { label: "Zero Power",      needsDir: false, needsPower: false, danger: false },
   pair_safe_stop:       { label: "Safe Stop",       needsDir: false, needsPower: false, danger: true  },
   pair_abort:           { label: "Abort",           needsDir: false, needsPower: false, danger: true  },
@@ -257,6 +258,12 @@ export function PairControlView({ gatewayId }: { gatewayId: string }) {
     if (type === "pair_automatic_start") {
       args.ramp_step_kw = Number(rampStep) || undefined;
       args.ramp_interval_seconds = Number(rampInt) || undefined;
+    }
+    if (type === "pair_next_step") {
+      // carry the run we think is active so the gateway only advances a matching one
+      const p = pl(sel);
+      args.expected_runtime = { run_id: p.run_id ?? null, stage: sel?.stage ?? null,
+                                last_updated_at: sel?.sample_time_utc ?? null };
     }
     if (type === "pair_safe_stop" || type === "pair_abort" || type === "safe_stop_all") {
       args.open_bms = openBms;

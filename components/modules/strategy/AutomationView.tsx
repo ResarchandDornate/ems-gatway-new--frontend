@@ -338,6 +338,28 @@ export function AutomationView({ gatewayId }: { gatewayId: string }) {
     });
   }, [events.data, filter]);
 
+  async function rearm() {
+    setSaving(true); setErr(null); setNote(null);
+    try {
+      const c = await fetch(COMMANDS_URL, {
+        method: "POST", headers: { "content-type": "application/json", ...authHeaders() },
+        body: JSON.stringify({ gateway_id: gatewayId, command_type: "automation_rearm",
+          arguments: { expected_config_revision: st?.config_revision ?? null,
+            expected_safety_epoch: (st?.payload as Record<string, unknown> | undefined)?.safety_epoch ?? null },
+          requires_readback: true }),
+      });
+      if (c.status === 403) throw new Error("This account is not allowed to command automation.");
+      if (!c.ok) throw new Error(`Rearm rejected (${c.status})`);
+      const id = (await c.json()).command_id as string;
+      setNote("Rearm sent \u2014 awaiting readback\u2026");
+      const back = await awaitReadback(id);
+      if (back.status === "completed") { setNote(`Gateway completed rearm${back.verified ? " (verified)" : ""}.`); status.refetch(); }
+      else if (back.status == null) setErr("No readback in time \u2014 the gateway may be offline. Rearm is still pending.");
+      else setErr(`Gateway ${back.status} rearm${back.errorCode ? ` [${back.errorCode}]` : ""}${back.reason ? `: ${back.reason}` : ""}.`);
+    } catch (e) { setErr(e instanceof Error ? e.message : "Rearm failed."); }
+    finally { setSaving(false); }
+  }
+
   async function save() {
     setSaving(true); setErr(null); setNote(null);
     try {
@@ -428,6 +450,12 @@ export function AutomationView({ gatewayId }: { gatewayId: string }) {
         </span>
         {st?.fault_latched && <span className="pill red"><span className="dot" />Fault Latched</span>}
         {st?.safe_stop_requested && <span className="pill red"><span className="dot" />Safe Stop Requested</span>}
+        {(st?.fault_latched || st?.safe_stop_requested) && (
+          <button onClick={() => requireAuth(rearm)} disabled={saving}
+            className="btn-outline" style={{ color: "var(--red)", borderColor: "var(--red)" }}>
+            Rearm
+          </button>
+        )}
       </div>
 
       {/* Editor */}
