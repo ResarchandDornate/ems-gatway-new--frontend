@@ -1,7 +1,7 @@
 "use client";
 
-import { useState } from "react";
-import { Lock, Loader2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Lock, Loader2, Eye, EyeOff, ArrowLeft } from "lucide-react";
 import { login, activeSiteName, LoginError } from "@/lib/central";
 import ApertureCarousel, { type Slide } from "@/components/ui/aperture-carousel";
 
@@ -23,32 +23,52 @@ const SLIDES: Slide[] = [
   { image: U("1497440001374-f26997328c1b"), title: "Every Panel", caption: "From the array to the battery, in one view." },
 ];
 
+const RESET_REQUEST_URL = "/api/central/auth/password-reset/request";
+const RESET_CONFIRM_URL = "/api/central/auth/password-reset/confirm";
+const RESEND_SECONDS = 30;
+const MIN_PW = 8;
+
+type Mode = "signin" | "reset";
+type ResetStep = "request" | "confirm";
+
 /**
  * Sign in to the Ornate Central EMS Backend.
  *
  * The field is an email now, not a username: the central backend authenticates
- * on `{ email, password }` and rejects a bare username with 422, not 401, so a
- * "customer"-style login fails as a malformed request rather than a wrong one.
- * The one exception is the demo account, `customer` / `customer`, which this
- * app's own server answers with a synthetic plant (lib/server/central/demo.ts)
- * — so the field is plain text, or the browser would refuse "customer".
+ * on `{ email, password }`. The one exception is the demo account,
+ * `customer` / `customer`, answered by this app's own server.
  *
- * No "remember me". The UGX form had one because that client chose between
- * sessionStorage and localStorage; the central token carries its own expiry in
- * the JWT and is held until it
- * expires either way. A checkbox that changed nothing would be worse than no
- * checkbox.
- *
- * No `onSuccess` either — the session is an external store and the gate
- * subscribes to it, so a successful sign-in re-renders the gate on its own.
- * The callback this used to take was a second path to the same state, and the
- * two could disagree.
+ * Forgot-password is a second mode on the same card: request an OTP to the
+ * registered number, then set a new password with that OTP. The two reset calls
+ * go to the central backend through the same `/api/central` proxy as sign-in.
  */
 export function LoginModal({ hero = true }: { hero?: boolean }) {
+  const [mode, setMode] = useState<Mode>("signin");
+
+  // sign-in
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [showPw, setShowPw] = useState(false);
+
+  // reset
+  const [step, setStep] = useState<ResetStep>("request");
+  const [resetId, setResetId] = useState("");
+  const [otp, setOtp] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [confirmPw, setConfirmPw] = useState("");
+  const [showNew, setShowNew] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetErr, setResetErr] = useState<string | null>(null);
+  const [resetMsg, setResetMsg] = useState<string | null>(null);
+  const [cooldown, setCooldown] = useState(0);
+
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const id = setTimeout(() => setCooldown((c) => c - 1), 1000);
+    return () => clearTimeout(id);
+  }, [cooldown]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -68,53 +88,101 @@ export function LoginModal({ hero = true }: { hero?: boolean }) {
     setLoading(true);
     try {
       await login(email, pass);
-      /* Nothing to do on success. write() notified the store, the gate is
-         subscribed, and this component is about to be unmounted by it. */
     } catch (err) {
-      /* LoginError already carries a message written for the person reading
-         it — auth.ts separates "that password was wrong" from "the site is not
-         responding", which is the distinction that stops an operator retyping
-         their password while a plant is offline. */
       setError(
-        err instanceof LoginError || err instanceof Error
-          ? err.message
-          : "Sign-In Failed",
+        err instanceof LoginError || err instanceof Error ? err.message : "Sign-In Failed",
       );
     } finally {
       setLoading(false);
     }
   }
 
+  function openReset() {
+    setMode("reset"); setStep("request");
+    setResetId(username); setOtp(""); setNewPw(""); setConfirmPw("");
+    setResetErr(null); setResetMsg(null);
+  }
+  function backToSignIn() {
+    setMode("signin"); setError(null);
+    if (resetId) setUsername(resetId);
+  }
+
+  async function resetErrorMessage(r: Response): Promise<string> {
+    if (r.status === 404 || r.status === 405) return "Password reset is not available yet.";
+    if (r.status === 429) return "Too many attempts — please wait a minute and try again.";
+    try {
+      const d = await r.json();
+      if (typeof d?.detail === "string") return d.detail;
+    } catch { /* fall through */ }
+    return `Request failed (${r.status}).`;
+  }
+
+  async function requestOtp() {
+    if (!resetId.trim()) { setResetErr("Enter your registered email or phone."); return; }
+    setResetBusy(true); setResetErr(null); setResetMsg(null);
+    try {
+      const r = await fetch(RESET_REQUEST_URL, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ identifier: resetId.trim() }),
+      });
+      if (!r.ok) throw new Error(await resetErrorMessage(r));
+      setStep("confirm"); setCooldown(RESEND_SECONDS);
+      setResetMsg("If that account exists, an OTP has been sent to the registered number.");
+    } catch (err) {
+      setResetErr(err instanceof Error ? err.message : "Could not send OTP.");
+    } finally { setResetBusy(false); }
+  }
+
+  async function confirmReset() {
+    if (otp.trim().length < 4) { setResetErr("Enter the OTP you received."); return; }
+    if (newPw.length < MIN_PW) { setResetErr(`Password must be at least ${MIN_PW} characters.`); return; }
+    if (newPw !== confirmPw) { setResetErr("The two passwords do not match."); return; }
+    setResetBusy(true); setResetErr(null); setResetMsg(null);
+    try {
+      const r = await fetch(RESET_CONFIRM_URL, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ identifier: resetId.trim(), otp: otp.trim(), new_password: newPw }),
+      });
+      if (!r.ok) throw new Error(await resetErrorMessage(r));
+      setMode("signin"); setError(null);
+      setUsername(resetId); setPassword("");
+      setResetMsg(null);
+    } catch (err) {
+      setResetErr(err instanceof Error ? err.message : "Could not reset password.");
+    } finally { setResetBusy(false); }
+  }
+
   const site = activeSiteName();
 
-  const form = (
+  const signInForm = (
     <form onSubmit={handleSubmit} className="space-y-3">
       <div>
         <label className="filter-label">Email</label>
         <input
-          type="text"
-          inputMode="email"
-          autoCapitalize="none"
-          spellCheck={false}
-          required
-          value={username}
-          onChange={(e) => setUsername(e.target.value)}
-          className="filter-input"
-          placeholder="you@ornatesolar.com"
-          autoComplete="email"
-          autoFocus
+          type="text" inputMode="email" autoCapitalize="none" spellCheck={false} required
+          value={username} onChange={(e) => setUsername(e.target.value)}
+          className="filter-input" placeholder="you@ornatesolar.com" autoComplete="email" autoFocus
         />
       </div>
       <div>
         <label className="filter-label">Password</label>
-        <input
-          type="password"
-          required
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          className="filter-input"
-          autoComplete="current-password"
-        />
+        <div className="relative">
+          <input
+            type={showPw ? "text" : "password"} required
+            value={password} onChange={(e) => setPassword(e.target.value)}
+            className="filter-input pr-10" autoComplete="current-password"
+          />
+          <button type="button" onClick={() => setShowPw((v) => !v)} tabIndex={-1}
+            aria-label={showPw ? "Hide password" : "Show password"}
+            className="absolute inset-y-0 right-0 flex items-center pr-3 text-muted hover:text-ink">
+            {showPw ? <EyeOff size={15} /> : <Eye size={15} />}
+          </button>
+        </div>
+        <div className="text-right mt-1">
+          <button type="button" onClick={openReset} className="text-[11px] text-accent hover:underline">
+            Forgot password?
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -123,23 +191,16 @@ export function LoginModal({ hero = true }: { hero?: boolean }) {
         </div>
       )}
 
-      <button
-        type="submit"
-        disabled={loading || !username || !password}
-        className="btn-primary w-full justify-center disabled:opacity-50 disabled:cursor-not-allowed"
-      >
+      <button type="submit" disabled={loading || !username || !password}
+        className="btn-primary w-full justify-center disabled:opacity-50 disabled:cursor-not-allowed">
         {loading && <Loader2 size={13} className="animate-spin" />}
         {loading ? "Signing In…" : "Sign In"}
       </button>
 
       <p className="text-[11px] text-muted text-center pt-1">
         Just looking?{" "}
-        <button
-          type="button"
-          onClick={tryDemo}
-          disabled={loading}
-          className="text-accent font-medium hover:underline disabled:opacity-50"
-        >
+        <button type="button" onClick={tryDemo} disabled={loading}
+          className="text-accent font-medium hover:underline disabled:opacity-50">
           Try the demo
         </button>
         {" "}· <span className="font-mono">{DEMO_LOGIN}</span> / <span className="font-mono">{DEMO_LOGIN}</span>
@@ -147,8 +208,92 @@ export function LoginModal({ hero = true }: { hero?: boolean }) {
     </form>
   );
 
-  /* The mobile app (/m) keeps the compact card: the carousel is the website's
-     sign-in, and on a phone shell it would push the form below the fold. */
+  const resetForm = (
+    <div className="space-y-3">
+      <button type="button" onClick={backToSignIn}
+        className="inline-flex items-center gap-1 text-[11px] text-muted hover:text-ink">
+        <ArrowLeft size={13} /> Back to sign in
+      </button>
+
+      {step === "request" ? (
+        <form onSubmit={(e) => { e.preventDefault(); requestOtp(); }} className="space-y-3">
+          <div>
+            <label className="filter-label">Registered email or phone</label>
+            <input
+              type="text" autoCapitalize="none" spellCheck={false} required
+              value={resetId} onChange={(e) => setResetId(e.target.value)}
+              className="filter-input" placeholder="you@ornatesolar.com or 9876543210" autoFocus
+            />
+          </div>
+          <button type="submit" disabled={resetBusy || !resetId.trim()}
+            className="btn-primary w-full justify-center disabled:opacity-50 disabled:cursor-not-allowed">
+            {resetBusy && <Loader2 size={13} className="animate-spin" />}
+            {resetBusy ? "Sending…" : "Send OTP"}
+          </button>
+        </form>
+      ) : (
+        <form onSubmit={(e) => { e.preventDefault(); confirmReset(); }} className="space-y-3">
+          <div>
+            <label className="filter-label">OTP</label>
+            <input
+              type="text" inputMode="numeric" autoComplete="one-time-code" required
+              value={otp} onChange={(e) => setOtp(e.target.value.replace(/\D/g, ""))}
+              className="filter-input tracking-[0.3em]" placeholder="------" autoFocus
+            />
+            <div className="text-right mt-1">
+              <button type="button" onClick={requestOtp} disabled={resetBusy || cooldown > 0}
+                className="text-[11px] text-accent hover:underline disabled:text-muted disabled:no-underline">
+                {cooldown > 0 ? `Resend OTP in ${cooldown}s` : "Resend OTP"}
+              </button>
+            </div>
+          </div>
+          <div>
+            <label className="filter-label">New password</label>
+            <div className="relative">
+              <input
+                type={showNew ? "text" : "password"} required
+                value={newPw} onChange={(e) => setNewPw(e.target.value)}
+                className="filter-input pr-10" autoComplete="new-password"
+              />
+              <button type="button" onClick={() => setShowNew((v) => !v)} tabIndex={-1}
+                aria-label={showNew ? "Hide password" : "Show password"}
+                className="absolute inset-y-0 right-0 flex items-center pr-3 text-muted hover:text-ink">
+                {showNew ? <EyeOff size={15} /> : <Eye size={15} />}
+              </button>
+            </div>
+          </div>
+          <div>
+            <label className="filter-label">Confirm new password</label>
+            <input
+              type={showNew ? "text" : "password"} required
+              value={confirmPw} onChange={(e) => setConfirmPw(e.target.value)}
+              className="filter-input" autoComplete="new-password"
+            />
+          </div>
+          <button type="submit" disabled={resetBusy || !otp || !newPw || !confirmPw}
+            className="btn-primary w-full justify-center disabled:opacity-50 disabled:cursor-not-allowed">
+            {resetBusy && <Loader2 size={13} className="animate-spin" />}
+            {resetBusy ? "Updating…" : "Reset password"}
+          </button>
+        </form>
+      )}
+
+      {resetMsg && (
+        <div className="text-[12px] text-accent bg-accent/10 ring-1 ring-accent/25 rounded-md px-3 py-2 leading-relaxed">
+          {resetMsg}
+        </div>
+      )}
+      {resetErr && (
+        <div className="text-[12px] text-bad bg-bad/10 ring-1 ring-bad/30 rounded-md px-3 py-2 leading-relaxed">
+          {resetErr}
+        </div>
+      )}
+    </div>
+  );
+
+  const body = mode === "signin" ? signInForm : resetForm;
+  const heading = mode === "signin" ? "Sign In" : "Reset password";
+
   if (!hero) {
     return (
       <div className="fixed inset-0 z-50 bg-bg/95 backdrop-blur-md grid place-items-center px-5">
@@ -159,14 +304,12 @@ export function LoginModal({ hero = true }: { hero?: boolean }) {
             </div>
             <div>
               <h1 className="text-[15px] font-semibold text-ink leading-tight">
-                UnityESS Sign In
+                {mode === "signin" ? "UnityESS Sign In" : "Reset password"}
               </h1>
-              <div className="text-[11px] text-muted">
-                {site || "UnityESS Central EMS"}
-              </div>
+              <div className="text-[11px] text-muted">{site || "UnityESS Central EMS"}</div>
             </div>
           </div>
-          {form}
+          {body}
         </div>
       </div>
     );
@@ -174,28 +317,16 @@ export function LoginModal({ hero = true }: { hero?: boolean }) {
 
   return (
     <div className="fixed inset-0 z-50 bg-bg flex flex-col lg:grid lg:grid-cols-[minmax(0,1.3fr)_minmax(420px,1fr)] overflow-y-auto">
-      <ApertureCarousel
-        slides={SLIDES}
-        height="100%"
-        autoplay={6500}
-        ariaLabel="UnityESS"
-        className="shrink-0 !h-[34svh] lg:!h-full"
-      />
-
+      <ApertureCarousel slides={SLIDES} height="100%" autoplay={6500} ariaLabel="UnityESS" className="shrink-0 !h-[34svh] lg:!h-full" />
       <div className="flex-1 grid place-items-center px-5 py-10 sm:px-10">
         <div className="w-full max-w-[380px]">
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img src="/brand/unityess-logo.png" alt="UnityESS" width={176} height={24} className="brand-light h-6 w-auto mb-10" />
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img src="/brand/unityess-logo-dark.png" alt="UnityESS" width={176} height={24} className="brand-dark h-6 w-auto mb-10" />
-
-          <h1 className="text-[22px] font-semibold text-ink leading-tight">Sign In</h1>
-          <p className="text-[12px] text-muted mt-1 mb-6">
-            {site || "UnityESS Central EMS"}
-          </p>
-
-          {form}
-
+          <h1 className="text-[22px] font-semibold text-ink leading-tight">{heading}</h1>
+          <p className="text-[12px] text-muted mt-1 mb-6">{site || "UnityESS Central EMS"}</p>
+          {body}
           <p className="text-[11px] text-muted mt-10">© Ornate Solar · UnityESS</p>
         </div>
       </div>
