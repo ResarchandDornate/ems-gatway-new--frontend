@@ -146,7 +146,7 @@ async function awaitReadback(commandId: string): Promise<{ status: string | null
       const row = latestCommandRow((await r.json()).results ?? []);
       const fs = row?.final_status as string | undefined;
       if (fs && terminal.has(fs)) {
-        const rb = row.readback_value, pl = row.payload;
+        const rb = row?.readback_value, pl = row?.payload;
         const reason = pick(pl, "validation_reason") ?? pick(rb, "reason") ?? pick(rb, "error") ?? null;
         const errorCode = pick(pl, "gateway_error_code") ?? pick(rb, "gateway_error_code") ?? null;
         const verified = pick(pl, "verified") === true || pick(rb, "verified") === true;
@@ -244,6 +244,29 @@ function Card({ eyebrow, note, children }: { eyebrow: string; note?: string; chi
 }
 
 const words = (s: string | null | undefined) => (s ? s.replace(/_/g, " ") : "—");
+const num = (v: unknown, unit: string, dp = 1) =>
+  typeof v === "number" && Number.isFinite(v) ? `${v.toFixed(dp)} ${unit}` : "—";
+const onOff = (v: unknown) => (v == null ? "—" : v ? "Yes" : "No");
+const secs = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? `${Math.round(v)} s` : "—");
+const obj = (v: unknown) => (v && typeof v === "object" ? (v as Record<string, unknown>) : null);
+const plOf = (r?: StatusRow) => (r?.payload && typeof r.payload === "object" ? r.payload : {}) as Record<string, unknown>;
+/* last_failure_evidence is a nested object (cause + source time + BMS state); show its readable core. */
+const evidenceText = (v: unknown): string | null => {
+  const e = obj(v);
+  if (!e) return typeof v === "string" && v ? words(v) : null;
+  const cause = e.cause ?? e.reason ?? e.message;
+  const when = e.source_time_utc ?? e.at ?? e.time;
+  const parts = [cause ? words(String(cause)) : null, when ? `@ ${String(when)}` : null].filter(Boolean);
+  return parts.length ? parts.join(" ") : null;
+};
+function Reading({ label, value }: { label: string; value: React.ReactNode }) {
+  return (
+    <div className="flex items-baseline justify-between gap-3 py-0.5">
+      <span className="ps-stat-k">{label}</span>
+      <span className="text-[12px] text-ink2 text-right">{value}</span>
+    </div>
+  );
+}
 
 /** The solar power the supervisor is tracking, against the start/stop thresholds in the same
    record. Shows "unavailable" when the gateway marks the reading stale (solar_fresh false). */
@@ -328,6 +351,16 @@ export function AutomationView({ gatewayId }: { gatewayId: string }) {
   });
 
   const st = status.data?.[0];
+  /* v1.5.2 live projections off the raw S10 payload (absent on gateways that do not emit them). */
+  const sp = plOf(st);
+  const meter = obj(sp.meter_tracking);
+  const chan = obj(sp.channel_status);
+  const latchRaw = sp.latch;
+  const latchReason = typeof latchRaw === "string" ? words(latchRaw)
+    : obj(latchRaw) ? (words(String(obj(latchRaw)!.reason ?? obj(latchRaw)!.cause ?? "")) || "latched")
+    : (latchRaw ? "latched" : "");
+  const poolList = (k: string) => (Array.isArray(sp[k]) ? (sp[k] as unknown[]).map(String) : []);
+  const activePairs = poolList("active_pairs"), excludedPairs = poolList("excluded_pairs");
 
   // A new config_revision means the gateway's schedule changed (ours or someone else's). Reload the
   // form from it — but never over unsaved edits, so an operator mid-change is not clobbered.
@@ -497,7 +530,47 @@ export function AutomationView({ gatewayId }: { gatewayId: string }) {
             Rearm
           </button>
         )}
+        {latchReason && <span className="text-[11.5px]" style={{ color: "var(--red)" }}>Latched: {latchReason}</span>}
       </div>
+
+      {/* v1.5.2 meter-following live state (solar/load following target vs applied). */}
+      {meter && (
+        <Card eyebrow="Meter Following" note={words((meter.mode as string | null) ?? null)}>
+          <Reading label="Mode" value={words((meter.mode as string | null) ?? null)} />
+          <Reading label="Target Total" value={num(meter.target_total_kw, "kW")} />
+          <Reading label="Applied Total" value={num(meter.applied_total_kw, "kW")} />
+          <Reading label="Minimum Source" value={num(meter.minimum_source_kw, "kW")} />
+          {meter.reason != null && <Reading label="Reason" value={words(String(meter.reason))} />}
+        </Card>
+      )}
+
+      {/* v1.5.2 per-pair live status + recovery/failure (channel_status.{pair}). */}
+      {chan && (
+        <Card eyebrow="Per-Pair Live Status"
+              note={[activePairs.length ? `active ${activePairs.length}` : null, excludedPairs.length ? `excluded ${excludedPairs.length}` : null].filter(Boolean).join(" \u00b7 ") || undefined}>
+          <div className="grid gap-2" style={{ gridTemplateColumns: "repeat(auto-fit,minmax(240px,1fr))" }}>
+            {PAIRS.map((p) => {
+              const c = obj(chan[p]);
+              if (!c) return null;
+              const ev = evidenceText(c.last_failure_evidence);
+              const stopResult = obj(c.stop_result) ? String(obj(c.stop_result)!.status ?? "") : (c.stop_result != null ? String(c.stop_result) : "");
+              return (
+                <div key={p} className="surface-card" style={{ padding: "10px 12px" }}>
+                  <div className="text-[12px] font-semibold text-ink mb-1">{p.replace("_", " ").toUpperCase()}</div>
+                  <Reading label="Phase" value={words((c.phase as string | null) ?? null)} />
+                  <Reading label="Feedback Verified" value={onOff(c.feedback_verified)} />
+                  <Reading label="Recovery Count" value={typeof c.recovery_count === "number" ? String(c.recovery_count) : "\u2014"} />
+                  <Reading label="Healthy Elapsed" value={secs(c.recovery_healthy_elapsed_seconds)} />
+                  <Reading label="Hold Remaining" value={secs(c.recovery_hold_remaining_seconds)} />
+                  <Reading label="Operation Remaining" value={secs(c.operation_remaining_seconds)} />
+                  {stopResult && <Reading label="Stop Result" value={words(stopResult)} />}
+                  {ev && <p className="text-[11px] mt-1" style={{ color: "var(--red)" }}>Failure: {ev}</p>}
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+      )}
 
       {/* Editor */}
       <Card eyebrow="Schedule" note="Times in site timezone (Asia/Kolkata)">

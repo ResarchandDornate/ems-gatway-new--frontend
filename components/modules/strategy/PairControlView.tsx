@@ -61,6 +61,27 @@ type PairStatus = {
   payload?: Record<string, unknown> | null;
 };
 
+/* v1.5.2 control-panel projection: records[].control_summary. Gateway-evaluated limits/readiness
+   from the compact snapshot; rack-labelled values describe the SHARED bank, not one rack. Every
+   field is nullable (null = unavailable, never 0). */
+type ControlSummary = {
+  pcs_power_setpoint_kw?: number | null; pcs_actual_power_kw?: number | null;
+  rack_voltage_v?: number | null; rack_soc_percent?: number | null;
+  pcs_battery_voltage_v?: number | null; pcs_dc_bus_voltage_v?: number | null;
+  rack_charge_current_limit_a?: number | null; rack_discharge_current_limit_a?: number | null;
+  bms_charge_power_limit_kw?: number | null; bms_discharge_power_limit_kw?: number | null;
+  system_charge_power_limit_kw?: number | null; system_discharge_power_limit_kw?: number | null;
+  pcs_operating_state?: string | null; pcs_ready_state?: string | null;
+  pcs_dc_relay_feedback_closed?: boolean | null; pcs_ac_relay_feedback_closed?: boolean | null;
+  pcs_fault_shutdown?: boolean | null; pcs_epo?: boolean | null;
+  charge_allowed?: boolean | null; discharge_allowed?: boolean | null;
+  precharge_state?: string | null; precharge_state_applicable?: boolean | null; precharge_semantics?: string | null;
+  rack_and_pcs_input_match?: boolean | null; pcs_input_and_dc_bus_match?: boolean | null;
+  pcs_dc_bus_valid?: boolean | null; rack_voltage_valid?: boolean | null;
+  battery_asset_id?: string | null; rack_id?: string | null;
+  blockers?: unknown[] | null;
+};
+
 const num = (v: number | null | undefined, unit: string, dp = 1) =>
   typeof v === "number" && Number.isFinite(v) ? `${v.toFixed(dp)} ${unit}` : "—";
 const onOff = (v: boolean | null | undefined) => (v == null ? "—" : v ? "Yes" : "No");
@@ -232,6 +253,13 @@ export function PairControlView({ gatewayId }: { gatewayId: string }) {
   const runId = pl(sel).run_id as string | undefined;
   const runMode = pl(sel).run_mode as string | undefined;
   const lastError = pl(sel).last_error as string | undefined;
+  /* v1.5.2 control-summary for the selected pair, and its structured blocker list (the readable
+     form of last_error). Absent on gateways that do not emit it -- the panel then does not render. */
+  const csRaw = pl(sel).control_summary;
+  const cs = (csRaw && typeof csRaw === "object" ? csRaw : null) as ControlSummary | null;
+  const blockers = Array.isArray(cs?.blockers)
+    ? (cs!.blockers as unknown[]).map((b) => (typeof b === "string" ? b.replace(/_/g, " ") : String(b)))
+    : [];
   const ssaByPair = PAIRS.map((p) => [p, ssaOf(byPair.get(p))] as const).filter((e): e is readonly [Pair, SafeStopAll] => !!e[1]);
   const ssaSettled = (v: SafeStopAll) => isTerminal(v.status) || isTerminal(v.pair_status);
   const ssaActive = ssaByPair.some(([, v]) => !ssaSettled(v));
@@ -350,6 +378,48 @@ export function PairControlView({ gatewayId }: { gatewayId: string }) {
           );
         })}
       </div>
+
+      {/* v1.5.2 Control panel (control_summary) for the selected pair. Shared-bank values labelled. */}
+      {cs && (
+        <Card eyebrow={`Control Panel \u00b7 ${pair.replace("_", " ").toUpperCase()}`} note="Gateway-evaluated \u00b7 shared bank">
+          <Reading label="PCS Setpoint"            value={num(cs.pcs_power_setpoint_kw, "kW")} />
+          <Reading label="PCS Actual Power"        value={num(cs.pcs_actual_power_kw, "kW")} />
+          <Reading label="PCS Operating State"     value={words(cs.pcs_operating_state)} />
+          <Reading label="PCS Ready State"         value={words(cs.pcs_ready_state)} />
+          <Reading label="Charge Allowed"          value={onOff(cs.charge_allowed)} />
+          <Reading label="Discharge Allowed"       value={onOff(cs.discharge_allowed)} />
+          <Reading label="BMS Charge Limit"        value={num(cs.bms_charge_power_limit_kw, "kW")} />
+          <Reading label="BMS Discharge Limit"     value={num(cs.bms_discharge_power_limit_kw, "kW")} />
+          <Reading label="System Charge Limit"     value={num(cs.system_charge_power_limit_kw, "kW")} />
+          <Reading label="System Discharge Limit"  value={num(cs.system_discharge_power_limit_kw, "kW")} />
+          <Reading label="Rack Charge Current Lim"    value={num(cs.rack_charge_current_limit_a, "A")} />
+          <Reading label="Rack Discharge Current Lim" value={num(cs.rack_discharge_current_limit_a, "A")} />
+          <Reading label="PCS Battery Voltage"     value={num(cs.pcs_battery_voltage_v, "V")} />
+          <Reading label="PCS DC Bus Voltage"      value={num(cs.pcs_dc_bus_voltage_v, "V")} />
+          <Reading label="Rack Voltage (bank)"     value={num(cs.rack_voltage_v, "V")} />
+          <Reading label="Rack SOC (bank)"         value={num(cs.rack_soc_percent, "%", 1)} />
+          <Reading label="DC Relay Closed"         value={onOff(cs.pcs_dc_relay_feedback_closed)} />
+          <Reading label="AC Relay Closed"         value={onOff(cs.pcs_ac_relay_feedback_closed)} />
+          <Reading label="Fault Shutdown"          value={onOff(cs.pcs_fault_shutdown)} />
+          <Reading label="EPO"                     value={onOff(cs.pcs_epo)} />
+          <Reading label="Precharge State"         value={cs.precharge_state_applicable === false ? "N/A" : words(cs.precharge_state)} />
+          <Reading label="Precharge Semantics"     value={words(cs.precharge_semantics)} />
+          <Reading label="Rack/PCS Input Match"    value={onOff(cs.rack_and_pcs_input_match)} />
+          <Reading label="PCS Input / DC Bus Match" value={onOff(cs.pcs_input_and_dc_bus_match)} />
+          <Reading label="DC Bus Valid"            value={onOff(cs.pcs_dc_bus_valid)} />
+          <Reading label="Rack Voltage Valid"      value={onOff(cs.rack_voltage_valid)} />
+          <Reading label="Battery Asset"           value={words(cs.battery_asset_id)} />
+          <Reading label="Rack"                    value={words(cs.rack_id)} />
+          {blockers.length > 0 && (
+            <div className="mt-2">
+              <div className="ps-stat-k">Blockers</div>
+              <ul className="text-[11.5px] list-disc pl-4" style={{ color: "var(--red)" }}>
+                {blockers.map((b, i) => <li key={i}>{b}</li>)}
+              </ul>
+            </div>
+          )}
+        </Card>
+      )}
 
       {/* Run progress for the selected pair (Phase 6.3.10 steps[]) */}
       {(selSteps.length > 0 || lastError) && (
