@@ -38,3 +38,37 @@ export function latestCommandRow<T extends Row>(rows: readonly T[] | null | unde
   }
   return best ?? rows[0];
 }
+
+/* The Cleanedge test gateway (profile cleanedge_kinetics) stays on the pre-v1.5.2 readback
+   behaviour; the state-based confirmation below is for v1.5.2 gateways only. */
+export const CLEANEDGE_GATEWAY_IDS = new Set<string>(["1545be97-67a4-4491-9bc8-48070fe9e607"]);
+
+export function isCleanedgeGateway(id: string | null | undefined): boolean {
+  return !!id && CLEANEDGE_GATEWAY_IDS.has(id);
+}
+
+type AutomationStatusLike = {
+  automation_enabled?: boolean | null;
+  config_revision?: string | number | null;
+  fault_latched?: boolean | null;
+  safe_stop_requested?: boolean | null;
+} | null | undefined;
+
+/* Whether an automation command has visibly taken effect in the gateway's automation_status
+   record -- used only when S9 carries no command result, to confirm against what the gateway does
+   publish: config_revision for a schedule save, automation_enabled for enable/disable, and the
+   fault/safe-stop latch for rearm. */
+export function automationApplied(
+  commandType: string,
+  preRevision: string | number | null,
+  st: AutomationStatusLike,
+): boolean {
+  if (!st) return false;
+  switch (commandType) {
+    case "automation_enable":       return st.automation_enabled === true;
+    case "automation_disable":      return st.automation_enabled === false;
+    case "automation_set_schedule": return st.config_revision != null && st.config_revision !== preRevision;
+    case "automation_rearm":        return st.fault_latched !== true && st.safe_stop_requested !== true;
+    default:                        return false;
+  }
+}

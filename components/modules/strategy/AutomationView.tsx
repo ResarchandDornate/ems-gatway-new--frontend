@@ -14,7 +14,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getSession } from "@/lib/central";
-import { latestCommandRow } from "@/lib/central/commandState";
+import { automationApplied, isCleanedgeGateway, latestCommandRow } from "@/lib/central/commandState";
 import { usePasswordGate } from "./controlAuth";
 
 const PAIRS = ["pair_1", "pair_2", "pair_3", "pair_4"] as const;
@@ -155,6 +155,25 @@ async function awaitReadback(commandId: string): Promise<{ status: string | null
     } catch { /* keep polling */ }
   }
   return { status: null, reason: null, verified: false, errorCode: null };
+}
+
+/* S9 carries no command result on this deployment, so for a v1.5.2 gateway an automation command
+   is confirmed by watching the state the gateway does publish (automation_status): config_revision
+   for a schedule save, automation_enabled for enable/disable, the latch for rearm. Returns true
+   once the change is observed, false if it has not appeared within the window. */
+async function confirmByStatus(gatewayId: string, commandType: string,
+                               preRevision: string | number | null): Promise<boolean> {
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 2_000));
+    try {
+      const r = await fetch(STATUS_URL(gatewayId), { headers: authHeaders(), cache: "no-store" });
+      if (!r.ok) continue;
+      const st = ((await r.json()).results ?? [])[0];
+      if (automationApplied(commandType, preRevision, st)) return true;
+    } catch { /* keep polling */ }
+  }
+  return false;
 }
 
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -355,7 +374,11 @@ export function AutomationView({ gatewayId }: { gatewayId: string }) {
       setNote("Rearm sent \u2014 awaiting readback\u2026");
       const back = await awaitReadback(id);
       if (back.status === "completed") { setNote(`Gateway completed rearm${back.verified ? " (verified)" : ""}.`); status.refetch(); }
-      else if (back.status == null) setErr("No readback in time \u2014 the gateway may be offline. Rearm is still pending.");
+      else if (back.status == null) {
+        if (isCleanedgeGateway(gatewayId)) setErr("No readback in time \u2014 the gateway may be offline. Rearm is still pending.");
+        else if (await confirmByStatus(gatewayId, "automation_rearm", st?.config_revision ?? null)) { setNote("Gateway applied rearm (confirmed from status)."); status.refetch(); }
+        else { setNote("Rearm sent \u2014 the gateway confirms in Automation Events, not on this channel \u2014 check the events below."); status.refetch(); }
+      }
       else setErr(`Gateway ${back.status} rearm${back.errorCode ? ` [${back.errorCode}]` : ""}${back.reason ? `: ${back.reason}` : ""}.`);
     } catch (e) { setErr(e instanceof Error ? e.message : "Rearm failed."); }
     finally { setSaving(false); }
@@ -429,7 +452,18 @@ export function AutomationView({ gatewayId }: { gatewayId: string }) {
         baselineRef.current = clone(form);
         status.refetch();                          // the new config_revision reloads the form
       } else if (back.status == null) {
-        setErr(`No readback in time — the gateway may be offline. ${label} is still pending.`);
+        // S9 carries no command result on this deployment. Cleanedge keeps the original message;
+        // a v1.5.2 gateway confirms from the state it actually publishes (automation_status).
+        if (isCleanedgeGateway(gatewayId)) {
+          setErr(`No readback in time — the gateway may be offline. ${label} is still pending.`);
+        } else if (await confirmByStatus(gatewayId, commandType, expectedRevision)) {
+          setNote(`Gateway applied ${label} (confirmed from status).`);
+          baselineRef.current = clone(form);
+          status.refetch();
+        } else {
+          setNote(`${label} sent. This gateway confirms in Automation Events, not on this channel — check the events below.`);
+          status.refetch();
+        }
       } else {
         setErr(`Gateway ${back.status} ${label}${back.errorCode ? ` [${back.errorCode}]` : ""}${back.reason ? `: ${back.reason}` : ""}.`);
       }
