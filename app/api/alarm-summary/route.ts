@@ -30,6 +30,10 @@ export const runtime = "nodejs";
    one server fan-out, without ever sharing across tokens/gateways/units. Mirrors s2General's own
    20 s window; kept a touch under the 30 s badge poll. */
 const TTL_MS = 10_000;
+/* Reach the co-located /api/central proxy on the server's own loopback, never the public origin
+   (that would route the request back out through the CDN into this same container and hang). */
+const INTERNAL_BASE = `http://127.0.0.1:${process.env.PORT ?? "3000"}`;
+const READ_TIMEOUT_MS = 8_000;
 const cache = new Map<string, { at: number; p: Promise<AlarmSummary> }>();
 
 export async function GET(req: NextRequest) {
@@ -45,7 +49,7 @@ export async function GET(req: NextRequest) {
   const hit = cache.get(key);
   const p = hit && Date.now() - hit.at < TTL_MS
     ? hit.p
-    : build(req.nextUrl.origin, auth, gatewayId, sourceIds);
+    : build(INTERNAL_BASE, auth, gatewayId, sourceIds);
   if (p !== hit?.p) {
     const now = Date.now();
     if (cache.size > 200) for (const [k, v] of cache) if (now - v.at >= TTL_MS) cache.delete(k);
@@ -69,6 +73,7 @@ async function build(origin: string, auth: string, gatewayId: string, sourceIds:
   const read = async <T>(path: string): Promise<T> => {
     const r = await fetch(`${origin}/api/central/${path}`, {
       headers: { authorization: auth, accept: "application/json" }, cache: "no-store",
+      signal: AbortSignal.timeout(READ_TIMEOUT_MS),
     });
     if (!r.ok) throw new Error(`central responded ${r.status}`);
     return r.json() as Promise<T>;
