@@ -14,7 +14,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getSession } from "@/lib/central";
-import { automationApplied, isCleanedgeGateway, latestCommandRow } from "@/lib/central/commandState";
+import { automationApplied, latestCommandRow } from "@/lib/central/commandState";
+import { matchesCommandEvent, evidenceText } from "@/lib/central/automationSignals";
 import { usePasswordGate } from "./controlAuth";
 
 const PAIRS = ["pair_1", "pair_2", "pair_3", "pair_4"] as const;
@@ -46,13 +47,18 @@ type EventRow = {
 };
 
 // ── form state ──────────────────────────────────────────────────────────────
-type PairForm = { enabled: boolean; chargeKw: string; dischargeKw: string };
+type ChargeMode = "fixed" | "solar_following";
+type DischargeMode = "fixed" | "load_following";
+type PairForm = { enabled: boolean; chargeKw: string; dischargeKw: string; chargeStopSoc: string; dischargeStopSoc: string };
 type Form = {
   enabled: boolean;
   chargeStart: string; chargeStop: string; dischargeStart: string; dischargeStop: string;
   startAboveKw: string; startHoldSeconds: string; stopBelowKw: string; stopHoldSeconds: string; maxAgeSeconds: string;
   prepLeadMin: string; dispatchLeadSec: string;
   days: Set<number>;
+  chargeMode: ChargeMode; dischargeMode: DischargeMode;
+  chargeMeterVerified: boolean; chargeMeterSign: string;
+  dischargeMeterVerified: boolean; dischargeMeterSign: string;
   pairs: Record<PairId, PairForm>;
 };
 
@@ -62,10 +68,15 @@ const DEFAULTS: Form = {
   startAboveKw: "100", startHoldSeconds: "60", stopBelowKw: "80", stopHoldSeconds: "30", maxAgeSeconds: "15",
   prepLeadMin: "15", dispatchLeadSec: "120",
   days: new Set([1, 2, 3, 4, 5, 6, 7]),
-  pairs: Object.fromEntries(PAIRS.map((p) => [p, { enabled: true, chargeKw: "5", dischargeKw: "5" }])) as Record<PairId, PairForm>,
+  chargeMode: "fixed", dischargeMode: "fixed",
+  chargeMeterVerified: false, chargeMeterSign: "1",
+  dischargeMeterVerified: false, dischargeMeterSign: "1",
+  pairs: Object.fromEntries(PAIRS.map((p) => [p, { enabled: true, chargeKw: "5", dischargeKw: "5", chargeStopSoc: "100", dischargeStopSoc: "0" }])) as Record<PairId, PairForm>,
 };
 
 const str = (v: unknown, d: string) => (v == null ? d : String(v));
+const asCharge = (v: unknown): ChargeMode => (v === "solar_following" ? "solar_following" : "fixed");
+const asDischarge = (v: unknown): DischargeMode => (v === "load_following" ? "load_following" : "fixed");
 
 /** The stored blob (Flutter shape) → the flat form. */
 function fromConfig(c: Record<string, unknown> | null | undefined): Form {
@@ -84,9 +95,12 @@ function fromConfig(c: Record<string, unknown> | null | undefined): Form {
     maxAgeSeconds: str(solar.max_age_seconds, "15"),
     prepLeadMin: str(timing.preparation_lead_minutes, "15"), dispatchLeadSec: str(timing.power_dispatch_lead_seconds, "120"),
     days,
+    chargeMode: asCharge(charge.power_mode), dischargeMode: asDischarge(discharge.power_mode),
+    chargeMeterVerified: charge.meter_verified === true, chargeMeterSign: str(charge.meter_power_sign, "1"),
+    dischargeMeterVerified: discharge.meter_verified === true, dischargeMeterSign: str(discharge.meter_power_sign, "1"),
     pairs: Object.fromEntries(PAIRS.map((p) => {
       const pc = (pairsIn[p] && typeof pairsIn[p] === "object" ? pairsIn[p] as Record<string, unknown> : {}) as Record<string, unknown>;
-      return [p, { enabled: pc.enabled !== false, chargeKw: str(pc.charge_kw, "5"), dischargeKw: str(pc.discharge_kw, "5") }];
+      return [p, { enabled: pc.enabled !== false, chargeKw: str(pc.charge_kw, "5"), dischargeKw: str(pc.discharge_kw, "5"), chargeStopSoc: str(pc.charge_stop_soc, "100"), dischargeStopSoc: str(pc.discharge_stop_soc, "0") }];
     })) as Record<PairId, PairForm>,
   };
 }
@@ -97,8 +111,8 @@ function toConfig(f: Form): Record<string, unknown> {
   const n = (s: string) => Number(s);
   return {
     enabled: f.enabled, timezone: "Asia/Kolkata", days: [...f.days].sort((a, b) => a - b),
-    charge: { start: f.chargeStart.trim(), stop: f.chargeStop.trim() },
-    discharge: { start: f.dischargeStart.trim(), stop: f.dischargeStop.trim() },
+    charge: { start: f.chargeStart.trim(), stop: f.chargeStop.trim(), power_mode: f.chargeMode, meter_verified: f.chargeMeterVerified, meter_power_sign: Number(f.chargeMeterSign) },
+    discharge: { start: f.dischargeStart.trim(), stop: f.dischargeStop.trim(), power_mode: f.dischargeMode, meter_verified: f.dischargeMeterVerified, meter_power_sign: Number(f.dischargeMeterSign) },
     solar: {
       start_above_kw: n(f.startAboveKw), start_hold_seconds: n(f.startHoldSeconds),
       stop_below_kw: n(f.stopBelowKw), stop_hold_seconds: n(f.stopHoldSeconds), max_age_seconds: n(f.maxAgeSeconds),
@@ -106,6 +120,7 @@ function toConfig(f: Form): Record<string, unknown> {
     timing: { preparation_lead_minutes: n(f.prepLeadMin), power_dispatch_lead_seconds: n(f.dispatchLeadSec) },
     pairs: Object.fromEntries(PAIRS.map((p) => [p, {
       enabled: f.pairs[p].enabled, charge_kw: n(f.pairs[p].chargeKw), discharge_kw: n(f.pairs[p].dischargeKw),
+      charge_stop_soc: n(f.pairs[p].chargeStopSoc), discharge_stop_soc: n(f.pairs[p].dischargeStopSoc),
     }])),
   };
 }
@@ -157,20 +172,32 @@ async function awaitReadback(commandId: string): Promise<{ status: string | null
   return { status: null, reason: null, verified: false, errorCode: null };
 }
 
-/* S9 carries no command result on this deployment, so for a v1.5.2 gateway an automation command
-   is confirmed by watching the state the gateway does publish (automation_status): config_revision
-   for a schedule save, automation_enabled for enable/disable, the latch for rearm. Returns true
-   once the change is observed, false if it has not appeared within the window. */
-async function confirmByStatus(gatewayId: string, commandType: string,
-                               preRevision: string | number | null): Promise<boolean> {
-  const deadline = Date.now() + 20_000;
+/* S9 carries no command result on this deployment, so an automation command is confirmed from the
+   state the gateway does publish: automation_status (config_revision for a schedule save,
+   automation_enabled for enable/disable, the latch for rearm), or a fresh matching event in
+   automation_events. Watching the event log too means a save that lands as configuration_saved a
+   little later is still confirmed instead of being reported as a timeout. Returns true once either
+   is seen, false if neither appears within the window. */
+async function confirmApplied(gatewayId: string, commandType: string,
+                              preRevision: string | number | null, sinceMs: number): Promise<boolean> {
+  const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 2_000));
     try {
-      const r = await fetch(STATUS_URL(gatewayId), { headers: authHeaders(), cache: "no-store" });
-      if (!r.ok) continue;
-      const st = ((await r.json()).results ?? [])[0];
-      if (automationApplied(commandType, preRevision, st)) return true;
+      const [sR, eR] = await Promise.all([
+        fetch(STATUS_URL(gatewayId), { headers: authHeaders(), cache: "no-store" }),
+        fetch(EVENTS_URL(gatewayId), { headers: authHeaders(), cache: "no-store" }).catch(() => null),
+      ]);
+      if (sR.ok) {
+        const st = ((await sR.json()).results ?? [])[0];
+        if (automationApplied(commandType, preRevision, st)) return true;
+      }
+      if (eR && eR.ok) {
+        for (const e of (((await eR.json()).results ?? []) as EventRow[])) {
+          const t = Date.parse(e.timestamp_utc ?? e.received_at_utc ?? "");
+          if (Number.isFinite(t) && t >= sinceMs - 5_000 && e.event_type && matchesCommandEvent(commandType, e.event_type)) return true;
+        }
+      }
     } catch { /* keep polling */ }
   }
   return false;
@@ -203,19 +230,40 @@ function validate(f: Form): string | null {
   if (!(prep >= 5 && prep <= 60)) return "Preparation lead must be 5–60 minutes.";
   if (!(disp >= 0 && disp <= 300)) return "Power dispatch lead must be 0–300 seconds.";
   if (disp >= prep * 60) return "Power dispatch lead must be shorter than the preparation lead.";
+  // v1.5.2: a following direction can only be enabled with a verified meter and an explicit sign,
+  // and following needs a zero power-dispatch lead (qualification and following cannot combine).
+  if (f.enabled && f.chargeMode === "solar_following") {
+    if (!f.chargeMeterVerified) return "Solar-following charge needs the meter marked verified.";
+    if (Number(f.chargeMeterSign) !== 1 && Number(f.chargeMeterSign) !== -1) return "Charge meter sign must be +1 or -1.";
+  }
+  if (f.enabled && f.dischargeMode === "load_following") {
+    if (!f.dischargeMeterVerified) return "Load-following discharge needs the meter marked verified.";
+    if (Number(f.dischargeMeterSign) !== 1 && Number(f.dischargeMeterSign) !== -1) return "Discharge meter sign must be +1 or -1.";
+  }
+  if (f.enabled && (f.chargeMode === "solar_following" || f.dischargeMode === "load_following") && Number(f.dispatchLeadSec) !== 0)
+    return "Following mode needs Power Dispatch lead = 0 s.";
+  for (const p of enabledPairs) {
+    const cc = Number(f.pairs[p].chargeStopSoc), dc = Number(f.pairs[p].dischargeStopSoc);
+    if (!(cc >= 1 && cc <= 100)) return `${p.replace("_", " ")} charge cutoff must be 1–100%.`;
+    if (!(dc >= 0 && dc < 100)) return `${p.replace("_", " ")} discharge cutoff must be 0–99%.`;
+    if (!(cc > dc)) return `${p.replace("_", " ")} charge cutoff must be above its discharge cutoff.`;
+  }
   return null;
 }
 
 /** Everything the gateway treats as the schedule — i.e. not the on/off flag. */
 function sameSchedule(a: Form, b: Form): boolean {
   const days = (f: Form) => [...f.days].sort((x, y) => x - y).join(",");
-  const pairs = (f: Form) => PAIRS.map((p) => `${f.pairs[p].enabled}:${f.pairs[p].chargeKw}:${f.pairs[p].dischargeKw}`).join("|");
+  const pairs = (f: Form) => PAIRS.map((p) => `${f.pairs[p].enabled}:${f.pairs[p].chargeKw}:${f.pairs[p].dischargeKw}:${f.pairs[p].chargeStopSoc}:${f.pairs[p].dischargeStopSoc}`).join("|");
   return a.chargeStart === b.chargeStart && a.chargeStop === b.chargeStop &&
          a.dischargeStart === b.dischargeStart && a.dischargeStop === b.dischargeStop &&
          a.startAboveKw === b.startAboveKw && a.startHoldSeconds === b.startHoldSeconds &&
          a.stopBelowKw === b.stopBelowKw && a.stopHoldSeconds === b.stopHoldSeconds && a.maxAgeSeconds === b.maxAgeSeconds &&
          a.prepLeadMin === b.prepLeadMin && a.dispatchLeadSec === b.dispatchLeadSec &&
-         days(a) === days(b) && pairs(a) === pairs(b);
+         days(a) === days(b) && pairs(a) === pairs(b) &&
+         a.chargeMode === b.chargeMode && a.dischargeMode === b.dischargeMode &&
+         a.chargeMeterVerified === b.chargeMeterVerified && a.chargeMeterSign === b.chargeMeterSign &&
+         a.dischargeMeterVerified === b.dischargeMeterVerified && a.dischargeMeterSign === b.dischargeMeterSign;
 }
 
 // ── atoms ───────────────────────────────────────────────────────────────────
@@ -243,22 +291,13 @@ function Card({ eyebrow, note, children }: { eyebrow: string; note?: string; chi
   );
 }
 
-const words = (s: string | null | undefined) => (s ? s.replace(/_/g, " ") : "—");
+const words = (s: unknown) => (s == null || s === "" ? "—" : String(s).replace(/_/g, " "));
 const num = (v: unknown, unit: string, dp = 1) =>
   typeof v === "number" && Number.isFinite(v) ? `${v.toFixed(dp)} ${unit}` : "—";
 const onOff = (v: unknown) => (v == null ? "—" : v ? "Yes" : "No");
 const secs = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? `${Math.round(v)} s` : "—");
 const obj = (v: unknown) => (v && typeof v === "object" ? (v as Record<string, unknown>) : null);
 const plOf = (r?: StatusRow) => (r?.payload && typeof r.payload === "object" ? r.payload : {}) as Record<string, unknown>;
-/* last_failure_evidence is a nested object (cause + source time + BMS state); show its readable core. */
-const evidenceText = (v: unknown): string | null => {
-  const e = obj(v);
-  if (!e) return typeof v === "string" && v ? words(v) : null;
-  const cause = e.cause ?? e.reason ?? e.message;
-  const when = e.source_time_utc ?? e.at ?? e.time;
-  const parts = [cause ? words(String(cause)) : null, when ? `@ ${String(when)}` : null].filter(Boolean);
-  return parts.length ? parts.join(" ") : null;
-};
 function Reading({ label, value }: { label: string; value: React.ReactNode }) {
   return (
     <div className="flex items-baseline justify-between gap-3 py-0.5">
@@ -303,6 +342,7 @@ export function AutomationView({ gatewayId }: { gatewayId: string }) {
   const [note, setNote] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [filter, setFilter] = useState<"All" | "Operations" | "Warnings">("All");
+  const [page, setPage] = useState(1);
   const { requireAuth, gate } = usePasswordGate();
   const baselineRef = useRef<Form | null>(null);   // the form as last loaded from the gateway
   const lastRevRef = useRef<string | number | null>(null);
@@ -391,9 +431,15 @@ export function AutomationView({ gatewayId }: { gatewayId: string }) {
     });
   }, [events.data, filter]);
 
+  const PAGE_SIZE = 10;
+  const pageCount = Math.max(1, Math.ceil(shownEvents.length / PAGE_SIZE));
+  const safePage = Math.min(page, pageCount);
+  const pageRows = shownEvents.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+
   async function rearm() {
     setSaving(true); setErr(null); setNote(null);
     try {
+      const startedAt = Date.now();
       const c = await fetch(COMMANDS_URL, {
         method: "POST", headers: { "content-type": "application/json", ...authHeaders() },
         body: JSON.stringify({ gateway_id: gatewayId, command_type: "automation_rearm",
@@ -408,9 +454,8 @@ export function AutomationView({ gatewayId }: { gatewayId: string }) {
       const back = await awaitReadback(id);
       if (back.status === "completed") { setNote(`Gateway completed rearm${back.verified ? " (verified)" : ""}.`); status.refetch(); }
       else if (back.status == null) {
-        if (isCleanedgeGateway(gatewayId)) setErr("No readback in time \u2014 the gateway may be offline. Rearm is still pending.");
-        else if (await confirmByStatus(gatewayId, "automation_rearm", st?.config_revision ?? null)) { setNote("Gateway applied rearm (confirmed from status)."); status.refetch(); }
-        else { setNote("Rearm sent \u2014 the gateway confirms in Automation Events, not on this channel \u2014 check the events below."); status.refetch(); }
+        if (await confirmApplied(gatewayId, "automation_rearm", st?.config_revision ?? null, startedAt)) { setNote("Gateway applied rearm (confirmed)."); status.refetch(); }
+        else { setNote("Rearm sent \u2014 the gateway confirms in Automation Events; it has not appeared yet, check the log below."); status.refetch(); }
       }
       else setErr(`Gateway ${back.status} rearm${back.errorCode ? ` [${back.errorCode}]` : ""}${back.reason ? `: ${back.reason}` : ""}.`);
     } catch (e) { setErr(e instanceof Error ? e.message : "Rearm failed."); }
@@ -467,6 +512,7 @@ export function AutomationView({ gatewayId }: { gatewayId: string }) {
         if (!cfg.ok && cfg.status !== 403) throw new Error(`Config save rejected (${cfg.status})`);
       }
 
+      const startedAt = Date.now();
       const c = await fetch(COMMANDS_URL, {
         method: "POST", headers: { "content-type": "application/json", ...authHeaders() },
         body: JSON.stringify({ gateway_id: gatewayId, command_type: commandType, arguments: args, requires_readback: true }),
@@ -485,16 +531,16 @@ export function AutomationView({ gatewayId }: { gatewayId: string }) {
         baselineRef.current = clone(form);
         status.refetch();                          // the new config_revision reloads the form
       } else if (back.status == null) {
-        // S9 carries no command result on this deployment. Cleanedge keeps the original message;
-        // a v1.5.2 gateway confirms from the state it actually publishes (automation_status).
-        if (isCleanedgeGateway(gatewayId)) {
-          setErr(`No readback in time — the gateway may be offline. ${label} is still pending.`);
-        } else if (await confirmByStatus(gatewayId, commandType, expectedRevision)) {
-          setNote(`Gateway applied ${label} (confirmed from status).`);
+        // S9 carries no command result on this deployment, so confirm from the state the gateway
+        // does publish — a new config_revision / enabled flag / latch, or a fresh success event in
+        // the log. Never report "offline" on a timeout: the change usually lands in Automation
+        // Events a short time later, which confirmApplied now watches for.
+        if (await confirmApplied(gatewayId, commandType, expectedRevision, startedAt)) {
+          setNote(`Gateway applied ${label} (confirmed).`);
           baselineRef.current = clone(form);
           status.refetch();
         } else {
-          setNote(`${label} sent. This gateway confirms in Automation Events, not on this channel — check the events below.`);
+          setNote(`${label} sent. The gateway confirms in Automation Events — it has not appeared yet, check the log below.`);
           status.refetch();
         }
       } else {
@@ -594,6 +640,64 @@ export function AutomationView({ gatewayId }: { gatewayId: string }) {
           </div>
         </div>
 
+        {/* v1.5.2 power mode per direction. Following needs a verified meter + sign and a 0 s dispatch lead. */}
+        <div className="grid gap-4 mb-4" style={{ gridTemplateColumns: "repeat(auto-fit,minmax(360px,1fr))" }}>
+          <div>
+            <div className="ps-stat-k mb-1.5">Charge Mode</div>
+            <div className="flex items-center gap-0.5 bg-surface/80 ring-1 ring-line rounded-md p-0.5 w-fit">
+              {(["fixed", "solar_following"] as ChargeMode[]).map((md) => (
+                <button key={md} type="button" onClick={() => set("chargeMode", md)}
+                  className={["px-3 py-1.5 rounded text-[12px] font-medium capitalize transition-colors",
+                    form.chargeMode === md ? "bg-accent/15 text-accent ring-1 ring-accent/20" : "text-muted hover:text-ink"].join(" ")}>
+                  {md.replace("_", " ")}
+                </button>
+              ))}
+            </div>
+            {form.chargeMode === "solar_following" && (
+              <div className="flex flex-wrap items-end gap-3 mt-2">
+                <button type="button" onClick={() => set("chargeMeterVerified", !form.chargeMeterVerified)}
+                  className={`px-2.5 py-1 rounded-md text-[11.5px] border ${form.chargeMeterVerified ? "bg-good/15 text-good border-good/40" : "bg-surface border-line text-muted"}`}>
+                  {form.chargeMeterVerified ? "Meter Verified" : "Meter Unverified"}
+                </button>
+                <label className="block">
+                  <span className="ps-stat-k mb-1 block">Meter Sign</span>
+                  <select value={form.chargeMeterSign} onChange={(e) => set("chargeMeterSign", e.target.value)}
+                    className="filter-input h-8 text-[11.5px]" style={{ width: 90 }}>
+                    <option value="1">+1</option><option value="-1">-1</option>
+                  </select>
+                </label>
+              </div>
+            )}
+          </div>
+          <div>
+            <div className="ps-stat-k mb-1.5">Discharge Mode</div>
+            <div className="flex items-center gap-0.5 bg-surface/80 ring-1 ring-line rounded-md p-0.5 w-fit">
+              {(["fixed", "load_following"] as DischargeMode[]).map((md) => (
+                <button key={md} type="button" onClick={() => set("dischargeMode", md)}
+                  className={["px-3 py-1.5 rounded text-[12px] font-medium capitalize transition-colors",
+                    form.dischargeMode === md ? "bg-accent/15 text-accent ring-1 ring-accent/20" : "text-muted hover:text-ink"].join(" ")}>
+                  {md.replace("_", " ")}
+                </button>
+              ))}
+            </div>
+            {form.dischargeMode === "load_following" && (
+              <div className="flex flex-wrap items-end gap-3 mt-2">
+                <button type="button" onClick={() => set("dischargeMeterVerified", !form.dischargeMeterVerified)}
+                  className={`px-2.5 py-1 rounded-md text-[11.5px] border ${form.dischargeMeterVerified ? "bg-good/15 text-good border-good/40" : "bg-surface border-line text-muted"}`}>
+                  {form.dischargeMeterVerified ? "Meter Verified" : "Meter Unverified"}
+                </button>
+                <label className="block">
+                  <span className="ps-stat-k mb-1 block">Meter Sign</span>
+                  <select value={form.dischargeMeterSign} onChange={(e) => set("dischargeMeterSign", e.target.value)}
+                    className="filter-input h-8 text-[11.5px]" style={{ width: 90 }}>
+                    <option value="1">+1</option><option value="-1">-1</option>
+                  </select>
+                </label>
+              </div>
+            )}
+          </div>
+        </div>
+
         {/* Days */}
         <div className="mb-4">
           <div className="ps-stat-k mb-1.5">Active Days</div>
@@ -651,6 +755,10 @@ export function AutomationView({ gatewayId }: { gatewayId: string }) {
                   <Field label="Charge (kW)" value={pf.chargeKw} onChange={(v) => setPair(p, { chargeKw: v })} w={90} />
                   <Field label="Discharge (kW)" value={pf.dischargeKw} onChange={(v) => setPair(p, { dischargeKw: v })} w={90} />
                 </div>
+                <div className="flex items-end gap-2 mt-2">
+                  <Field label="Charge Cutoff (%)" value={pf.chargeStopSoc} onChange={(v) => setPair(p, { chargeStopSoc: v })} w={90} />
+                  <Field label="Discharge Cutoff (%)" value={pf.dischargeStopSoc} onChange={(v) => setPair(p, { dischargeStopSoc: v })} w={90} />
+                </div>
               </div>
             );
           })}
@@ -666,10 +774,10 @@ export function AutomationView({ gatewayId }: { gatewayId: string }) {
       </Card>
 
       {/* Event log */}
-      <Card eyebrow="Automation Events" note={`${shownEvents.length} shown`}>
+      <Card eyebrow="Automation Events" note={shownEvents.length ? `${(safePage - 1) * PAGE_SIZE + 1}\u2013${Math.min(safePage * PAGE_SIZE, shownEvents.length)} of ${shownEvents.length}` : "0 shown"}>
         <div className="flex items-center gap-0.5 bg-surface/80 ring-1 ring-line rounded-md p-0.5 mb-3 w-fit">
           {(["All", "Operations", "Warnings"] as const).map((f) => (
-            <button key={f} onClick={() => setFilter(f)}
+            <button key={f} onClick={() => { setFilter(f); setPage(1); }}
               className={["px-3 py-1.5 rounded text-[12px] font-medium transition-colors",
                 filter === f ? "bg-accent/15 text-accent ring-1 ring-accent/20" : "text-muted hover:text-ink"].join(" ")}>
               {f}
@@ -681,6 +789,7 @@ export function AutomationView({ gatewayId }: { gatewayId: string }) {
         ) : !shownEvents.length ? (
           <p className="text-[12px] text-muted py-6 text-center">No automation events.</p>
         ) : (
+          <>
           <div className="overflow-x-auto">
             <table className="w-full text-[12px]">
               <thead>
@@ -692,7 +801,7 @@ export function AutomationView({ gatewayId }: { gatewayId: string }) {
                 </tr>
               </thead>
               <tbody>
-                {shownEvents.map((e) => {
+                {pageRows.map((e) => {
                   const k = (e.event_type ?? "").toLowerCase();
                   const warn = /fault|loss|mismatch|failed/.test(k);
                   const t = e.timestamp_utc ?? e.received_at_utc;
@@ -708,6 +817,16 @@ export function AutomationView({ gatewayId }: { gatewayId: string }) {
               </tbody>
             </table>
           </div>
+          {pageCount > 1 && (
+            <div className="flex items-center justify-between mt-3">
+              <button onClick={() => setPage(safePage - 1)} disabled={safePage <= 1}
+                className="btn-outline text-[12px]" style={{ opacity: safePage <= 1 ? 0.4 : 1 }}>Prev</button>
+              <span className="text-[11.5px] text-muted">Page {safePage} of {pageCount}</span>
+              <button onClick={() => setPage(safePage + 1)} disabled={safePage >= pageCount}
+                className="btn-outline text-[12px]" style={{ opacity: safePage >= pageCount ? 0.4 : 1 }}>Next</button>
+            </div>
+          )}
+          </>
         )}
       </Card>
       {gate}

@@ -23,6 +23,7 @@ import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getSession } from "@/lib/central";
 import { nextStepLastUpdatedAt } from "@/lib/central/commandState";
+import { parseErrorList, evidenceText } from "@/lib/central/automationSignals";
 import { usePasswordGate } from "./controlAuth";
 import { Lock, Unlock, Check, X, Loader2, Circle, Minus } from "lucide-react";
 
@@ -85,7 +86,9 @@ type ControlSummary = {
 const num = (v: number | null | undefined, unit: string, dp = 1) =>
   typeof v === "number" && Number.isFinite(v) ? `${v.toFixed(dp)} ${unit}` : "—";
 const onOff = (v: boolean | null | undefined) => (v == null ? "—" : v ? "Yes" : "No");
-const words = (s: string | null | undefined) => (s ? s.replace(/_/g, " ") : "—");
+const words = (s: unknown) => (s == null || s === "" ? "—" : String(s).replace(/_/g, " "));
+const secs = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? `${Math.round(v)} s` : "—");
+const objOf = (v: unknown) => (v && typeof v === "object" ? v as Record<string, unknown> : null);
 const authHeaders = (): Record<string, string> => {
   const s = getSession();
   return s ? { authorization: `Bearer ${s.token}` } : {};
@@ -151,19 +154,19 @@ function usePairStatus(gatewayId: string) {
   });
 }
 
-/** Whether the gateway's own automation supervisor is running. Null until the first read. */
-function useAutomationOn(gatewayId: string): boolean | null {
+/** The gateway's latest automation-status record — for the supervisor on/off flag and the per-pair
+   channel_status recovery/failure projections (v1.5.2). Null until the first read. */
+function useAutomationLatest(gatewayId: string): Record<string, unknown> | null {
   const { data } = useQuery({
     queryKey: ["central", "automation-status", gatewayId],
     queryFn: async () => {
       const r = await fetch(AUTO_URL(gatewayId), { headers: authHeaders(), cache: "no-store" });
       if (!r.ok) throw new Error(`Automation status unavailable (${r.status})`);
-      return ((await r.json()).results ?? []) as { automation_enabled: boolean | null }[];
+      return (((await r.json()).results ?? [])[0] ?? null) as Record<string, unknown> | null;
     },
     enabled: !!gatewayId, staleTime: 8_000, refetchInterval: 10_000,
   });
-  const e = data?.[0]?.automation_enabled;
-  return e == null ? null : e;
+  return data ?? null;
 }
 
 // ── small UI atoms, matching the house design ───────────────────────────────
@@ -225,7 +228,9 @@ function Steps({ steps, now, settled = false }: { steps: Step[]; now: number; se
 // ── view ─────────────────────────────────────────────────────────────────────
 export function PairControlView({ gatewayId }: { gatewayId: string }) {
   const { data: rows, error: statusErr } = usePairStatus(gatewayId);
-  const autoOn = useAutomationOn(gatewayId);
+  const autoRec = useAutomationLatest(gatewayId);
+  const autoEnabled = autoRec?.automation_enabled;
+  const autoOn: boolean | null = autoEnabled == null ? null : autoEnabled === true;
   const { requireAuth, relock, unlocked, gate } = usePasswordGate();
   /* Newest per pair: rows arrive newest first. */
   const byPair = new Map<string, PairStatus>();
@@ -244,6 +249,10 @@ export function PairControlView({ gatewayId }: { gatewayId: string }) {
   const [err, setErr]             = useState<string | null>(null);
 
   const sel = byPair.get(pair);
+  /* v1.5.2 per-pair recovery/failure from automation channel_status, for the selected pair. */
+  const autoPayload = objOf(autoRec?.payload) ?? {};
+  const chanAll = objOf(autoPayload.channel_status);
+  const chanSel = chanAll ? objOf(chanAll[pair]) : null;
   const sign = direction === "charge" ? "−" : "+";
   const powerMag = Math.abs(Number(powerKw));
   const powerOk = Number.isFinite(powerMag) && powerMag > 0;
@@ -252,7 +261,9 @@ export function PairControlView({ gatewayId }: { gatewayId: string }) {
   const selSteps = stepsOf(sel);
   const runId = pl(sel).run_id as string | undefined;
   const runMode = pl(sel).run_mode as string | undefined;
-  const lastError = pl(sel).last_error as string | undefined;
+  /* last_error can arrive as an array of tokens (rendered as one run-on string before) or a single
+     delimited string — parseErrorList gives one readable cause per item either way. */
+  const lastErrorList = parseErrorList(pl(sel).last_error);
   /* v1.5.2 control-summary for the selected pair, and its structured blocker list (the readable
      form of last_error). Absent on gateways that do not emit it -- the panel then does not render. */
   const csRaw = pl(sel).control_summary;
@@ -421,15 +432,35 @@ export function PairControlView({ gatewayId }: { gatewayId: string }) {
         </Card>
       )}
 
+      {/* v1.5.2 recovery / failure for the selected pair, from automation channel_status. */}
+      {chanSel && (
+        <Card eyebrow={`Recovery & Failure \u00b7 ${pair.replace("_", " ").toUpperCase()}`} note="Automation channel status">
+          <Reading label="Phase"               value={words(chanSel.phase)} />
+          <Reading label="Feedback Verified"    value={onOff(chanSel.feedback_verified as boolean | null | undefined)} />
+          <Reading label="Recovery Count"       value={typeof chanSel.recovery_count === "number" ? String(chanSel.recovery_count) : "\u2014"} />
+          <Reading label="Healthy Elapsed"      value={secs(chanSel.recovery_healthy_elapsed_seconds)} />
+          <Reading label="Hold Remaining"       value={secs(chanSel.recovery_hold_remaining_seconds)} />
+          <Reading label="Operation Remaining"  value={secs(chanSel.operation_remaining_seconds)} />
+          {evidenceText(chanSel.last_failure_evidence) && (
+            <p className="text-[11.5px] mt-2" style={{ color: "var(--red)" }}>Failure: {evidenceText(chanSel.last_failure_evidence)}</p>
+          )}
+        </Card>
+      )}
+
       {/* Run progress for the selected pair (Phase 6.3.10 steps[]) */}
-      {(selSteps.length > 0 || lastError) && (
+      {(selSteps.length > 0 || lastErrorList.length > 0) && (
         <Card eyebrow={`Run Progress · ${pair.replace("_", " ").toUpperCase()}`}
               note={runMode ? `${words(runMode)}${runId ? ` · ${String(runId).slice(0, 8)}` : ""}` : undefined}>
           <div key={runId ?? "run"}>
             <Steps steps={selSteps} now={now} />
           </div>
-          {lastError && (
-            <p className="text-[11.5px] mt-2" style={{ color: "var(--red)" }}>Last error: {lastError}</p>
+          {lastErrorList.length > 0 && (
+            <div className="mt-2">
+              <div className="ps-stat-k" style={{ color: "var(--red)" }}>Last error</div>
+              <ul className="text-[11.5px] list-disc pl-4" style={{ color: "var(--red)" }}>
+                {lastErrorList.map((e, i) => <li key={i}>{e}</li>)}
+              </ul>
+            </div>
           )}
         </Card>
       )}
