@@ -4,9 +4,10 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { Bell, Volume2, VolumeX, ChevronDown, User, LogOut, Sun, Moon, Activity, Settings } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { logout, getSession, subscribe, activeSiteName } from "@/lib/central";
-import { useAlarmSummary } from "@/hooks/useAlarmSummary";
-import { raisedForAlarm, type RaisedAlarmRef } from "@/lib/alarms/summary";
+import { useAppConfig } from "@/hooks/useAppConfig";
+import { fetchAlarms as fetchAlarmsCentral } from "@/lib/api/services/alarmsCentral.service";
 import { ackKey, ackedAt, acksVersion, subscribeAcks } from "@/lib/alarms/ack";
 import { PushAlerts } from "@/components/alarms/PushAlerts";
 
@@ -41,9 +42,30 @@ const TABS: { label: string; path: string }[] = [
   // { label: "Tag Mapping",               path: "/tag-mapping" },
 ];
 
-/* The bell's count + the raised ids the sound and aura key off come from the lightweight summary
-   (/api/alarm-summary) instead of a full 200-record fetch on every page. It polls once a minute,
-   in the background too, because the alarm sound depends on it. */
+/**
+ * How many alarm flags are raised right now, for the bell.
+ *
+ * The same derivation Alarm Monitoring lists (alarmsCentral: fault bits in S2
+ * that are unitless, not a `_value`, named for a failure, and non-zero) — there
+ * is no alarm endpoint, so this is a count of raised flags, not of events.
+ * It reads all nine S2 substreams, so it polls once a minute rather than on
+ * the 30 s cadence — including while the tab is hidden, because the alarm
+ * sound depends on it. undefined = not known, which is not zero.
+ */
+function useActiveAlarms() {
+  const { gatewayId } = useAppConfig();
+  const { data } = useQuery({
+    queryKey: ["central", "alarmCount", gatewayId],
+    queryFn: () => fetchAlarmsCentral(gatewayId, { page: 1, size: 200 }),
+    enabled: gatewayId.length > 0,
+    refetchInterval: 60_000,
+    /* Keeps polling in a background tab: the sound is for when nobody is looking. */
+    refetchIntervalInBackground: true,
+    staleTime: 110_000,
+    retry: false,
+  });
+  return data;
+}
 
 /* ── The alarm sound ──────────────────────────────────────────────────────────
    Any active alarm this browser has not acknowledged sounds as soon as it is
@@ -216,17 +238,10 @@ export function TopBar() {
      person. */
   const displayName = session?.username ?? "Account";
 
-  const summary = useAlarmSummary({ intervalMs: 60_000, background: true });
-  /* An acknowledged alarm is still raised, so the count includes it; a partial read is not an
-     authoritative count, so the badge shows "not available" rather than a wrong low number. */
-  const alarmCount = summary?.complete ? summary.total : undefined;
-  /* The bell and aura act on the last COMPLETE raised set when a read is partial, so a momentary
-     source failure never silences a still-raised alarm (raisedForAlarm). */
-  const lastComplete = useRef<RaisedAlarmRef[]>([]);
-  if (summary?.complete) lastComplete.current = summary.raised;
-  const raisedRecords = raisedForAlarm(summary, lastComplete.current).map((r) => ({ ...r, status: "active" as const }));
-  useAlarmSound(raisedRecords, muted);
-  const auraFlash = useAlarmAura(raisedRecords);
+  const alarmData = useActiveAlarms();
+  const alarmCount = alarmData?.total;
+  useAlarmSound(alarmData?.records, muted);
+  const auraFlash = useAlarmAura(alarmData?.records);
 
   // Sync theme state on mount
   useEffect(() => {

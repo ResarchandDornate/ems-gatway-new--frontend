@@ -5,7 +5,8 @@ import { PeriodNav, usePeriod, useSwipe } from "@/components/charts/PeriodNav";
 import { BucketBars } from "@/components/charts/BucketChart";
 import { LoadingState } from "@/components/shared/LoadingState";
 import { useRevenueRate } from "../revenueRate";
-import { useAlarmSummary } from "@/hooks/useAlarmSummary";
+import { useAlarms } from "@/hooks/useAlarms";
+import { activeAlarmFilters } from "@/components/dashboard/ActiveAlarms";
 
 // ── Theme ─────────────────────────────────────────────────────────────────────
 const BG      = "var(--bg)";
@@ -74,9 +75,8 @@ export function SingleStationData({ stationId }: { stationId: string }) {
      charging) when saved, else the diesel rate — the rule Financials and the
      dashboard's Revenue card use (../revenueRate). */
   const { rate, priceOf } = useRevenueRate(stationId);
-  /* Raised now (active or acknowledged) — the dashboard's count, not today's raises. From the
-     lightweight summary instead of a full alarm fetch; follows the unit picker as before. */
-  const activeAlarms = useAlarmSummary({ followPicker: true, intervalMs: 30_000 });
+  /* Raised now (active or acknowledged) — the dashboard's count, not today's raises. */
+  const { data: activeAlarms } = useAlarms(activeAlarmFilters(stationId));
 
   /* KPI values.
      `??` is NOT used on these: null means the meter behind them is silent, and
@@ -101,7 +101,7 @@ export function SingleStationData({ stationId }: { stationId: string }) {
   const yestRev        = priceOf(s?.yesterdayDischargeKwh);
   const totalRevenue   = totalRev != null ? fmtInr(totalRev) : "—";
   const yestRevenue    = yestRev != null ? fmtInr(yestRev) : "—";
-  const alarms         = activeAlarms?.complete && activeAlarms.total != null ? String(activeAlarms.total) : "—";
+  const alarms         = activeAlarms?.total != null ? String(activeAlarms.total) : "—";
   const efficiency     = s?.stationEfficiencyPct != null ? `${s.stationEfficiencyPct.toFixed(1)}%` : "—";
 
   const buckets = energy ?? [];
