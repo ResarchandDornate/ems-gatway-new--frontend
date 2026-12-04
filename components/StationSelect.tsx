@@ -49,6 +49,9 @@ export function StationSelect({
 
       {open && (
         <div className="absolute top-full left-0 mt-2 w-[min(440px,calc(100vw-20px))] bg-surface2 border border-line2 rounded-panel shadow-pop overflow-hidden z-50 animate-fade-in">
+          {/* Group Screen aggregates several sites; a single-gateway user has nothing to aggregate. */}
+          {stations.length > 1 && (
+          <>
           <button
             onClick={() => { onChange({ mode: "group" }); setOpen(false); }}
             className={[
@@ -67,6 +70,8 @@ export function StationSelect({
             </div>
           </button>
           <div className="border-t border-line" />
+          </>
+          )}
           <div className="py-1 max-h-[360px] overflow-y-auto">
             {stations.map((s) => {
               const isActive = value.mode === "station" && value.id === s.id;

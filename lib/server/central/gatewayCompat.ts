@@ -225,9 +225,9 @@ export function translate(path: string[], sp: URLSearchParams, method: string): 
      an admin route; an account without that scope gets 403 and the client
      falls back to the configured gateway alone. */
   if (joined === "gateways" && method === "GET") {
-    const site = SITE_ID();
-    if (!site) return { path: joined, query: "", local: [200, []] };
-    return { path: `admin/sites/${site}/gateways`, query: "", mapBody: unwrap };
+    /* The dashboard gateways endpoint returns the signed-in user's own gateways
+       (super_admin: all; a gateway-scoped user: only theirs). Bare list, no site. */
+    return { path: "gateways", query: "" };
   }
   if (path[0] !== "gateways" || path.length !== 3) return null;
   const [, gw, stream] = path;

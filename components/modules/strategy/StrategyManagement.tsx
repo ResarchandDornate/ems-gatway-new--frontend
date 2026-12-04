@@ -406,7 +406,8 @@ const STRATEGY_NAV: { key: NavKey; label: string }[] = [
    shown empty. Keyed by gateway id, like WIRING_ARCHIVED on the power-station
    screen. 1545be97… = test-gw-01, cleanedge_kinetics. */
 const PAIRCONTROL_ONLY = new Set<string>([
-  "1545be97-67a4-4491-9bc8-48070fe9e607",
+  "1545be97-67a4-4491-9bc8-48070fe9e607",   // test-gw-01 · cleanedge_kinetics
+  "ed61e2a6-4866-4cde-8a8e-7a70e2a64efd",   // ems-gw-1   · kalpa_lineage_elecod
 ]);
 
 export function StrategyManagement({ stationId }: { stationId: string }) {
